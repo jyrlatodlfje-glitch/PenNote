@@ -11,7 +11,9 @@ struct StartVoiceMemoIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        VoiceMemoCenter.shared.start(folderID: nil)
+        guard VoiceMemoCenter.shared.start(folderID: nil) else {
+            return .result(dialog: "이미 받아 적는 중이거나, 노트의 마이크·녹음이 켜져 있어 시작하지 않았습니다.")
+        }
         return .result(dialog: "받아 적기를 시작했습니다.")
     }
 }
@@ -25,7 +27,9 @@ struct StartVoiceMemoQuietIntent: AudioRecordingIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        VoiceMemoCenter.shared.start(folderID: nil)
+        guard VoiceMemoCenter.shared.start(folderID: nil) else {
+            return .result(dialog: "이미 받아 적는 중이거나, 노트의 마이크·녹음이 켜져 있어 시작하지 않았습니다.")
+        }
         return .result(dialog: "받아 적기를 시작했습니다.")
     }
 }

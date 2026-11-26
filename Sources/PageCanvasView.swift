@@ -59,13 +59,33 @@ final class PageCanvasView: UIView, PKCanvasViewDelegate, UITextViewDelegate, UI
     private lazy var movePan = UIPanGestureRecognizer(target: self, action: #selector(handlePan))
     private lazy var pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch))
     private lazy var lassoPan = UIPanGestureRecognizer(target: self, action: #selector(handleLasso))
-    /// 글상자는 꾹 누른 뒤 끌어야 옮겨진다. 그냥 밀면 노트가 스크롤된다(2026-11-21: 음성 글 상자가 끌려와 읽기 어려웠음).
+    /// 글 위를 꾹 누르면 아이폰처럼 돋보기가 뜨고, 누른 채 움직이면 커서가 따라간다(2026-11-26 회원님 요청).
+    /// (2026-11-21~25에는 꾹 누르기가 글상자 옮기기였다 → 이제 글상자는 왼쪽 위 손잡이 `moveKnob`를 끌어 옮긴다.)
+    /// 그냥 밀면 노트가 스크롤된다.
     private lazy var moveHold: UILongPressGestureRecognizer = {
         let gesture = UILongPressGestureRecognizer(target: self, action: #selector(handleHold))
         gesture.minimumPressDuration = 0.35
+        // 손가락만(펜은 필기에 쓰게)
+        gesture.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         return gesture
     }()
-    private var holdStart = CGPoint.zero
+    /// 돋보기로 커서를 옮기는 중인 글상자와 돋보기
+    private var loupeTextID: UUID?
+    private var loupe: UITextLoupeSession?
+    /// 고른 글상자의 왼쪽 위에 뜨는 옮기기 손잡이. 이것을 끌면 글상자가 옮겨진다(사진은 그대로 그냥 끌기).
+    private let moveKnob: UIImageView = {
+        let knob = UIImageView(image: UIImage(systemName: "arrow.up.and.down.and.arrow.left.and.right",
+                                              withConfiguration: UIImage.SymbolConfiguration(pointSize: 10, weight: .bold)))
+        knob.tintColor = .white
+        knob.contentMode = .center
+        knob.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.85)
+        knob.frame = CGRect(x: 0, y: 0, width: 22, height: 22)
+        knob.layer.cornerRadius = 11
+        knob.isHidden = true
+        return knob
+    }()
+    /// 손잡이를 잡았다고 보는 거리(화면 기준 pt — isOnKnob이 확대 배율로 나눔). 30이면 첫 글자 위 꾹 누르기까지 손잡이로 잡혀 20으로(흉내 검사 2026-11-26).
+    private static let knobReach: CGFloat = 20
     /// 손가락으로 다른 곳을 보러 갔으면, 받아쓰기 글이 들어와도 화면을 커서 쪽으로 끌고 가지 않는다.
     /// 페이지를 누르거나, 글씨 칸·키·마이크로 쓰기 시작하면 다시 커서를 따라간다.
     private var keepPosition = false
@@ -82,6 +102,8 @@ final class PageCanvasView: UIView, PKCanvasViewDelegate, UITextViewDelegate, UI
     private var lastLassoPoint = CGPoint.zero
     private var lassoGhost: UIImageView?
     private var lassoPicked: [PKStroke] = []
+    /// 올가미로 끌기 시작하기 전의 그림(끄는 도중에 풀리면 이것으로 되돌림)
+    private var lassoOriginal: PKDrawing?
     private var lassoRest: [PKStroke] = []
     /// 글상자의 일부 글자만 고른 경우: 글상자 ID → 고른 글자 범위들. 옮기기 시작할 때 떼어낸다.
     private var lassoPartial: [UUID: [NSRange]] = [:]
@@ -119,6 +141,7 @@ final class PageCanvasView: UIView, PKCanvasViewDelegate, UITextViewDelegate, UI
         handle.layer.cornerRadius = 10
         handle.isHidden = true
         underlay.addSubview(handle)
+        underlay.addSubview(moveKnob)
 
         for item in note.images {
             addImageView(for: item)
@@ -143,6 +166,9 @@ final class PageCanvasView: UIView, PKCanvasViewDelegate, UITextViewDelegate, UI
         }
         canvas.panGestureRecognizer.require(toFail: movePan)
         canvas.panGestureRecognizer.require(toFail: lassoPan)
+        // 키보드로 바꾼 직후 키보드가 저절로 내려가면 다시 띄우려고 본다(2026-11-26). 이 방식은 화면이 사라지면 저절로 풀린다.
+        NotificationCenter.default.addObserver(self, selector: #selector(keyboardDidHide),
+                                               name: UIResponder.keyboardDidHideNotification, object: nil)
         // 사진이 선택되어 있으면 두 손가락 벌리기는 사진 크기 조절이 먼저다.
         canvas.pinchGestureRecognizer?.require(toFail: pinch)
     }
@@ -408,6 +434,14 @@ final class PageCanvasView: UIView, PKCanvasViewDelegate, UITextViewDelegate, UI
         return true
     }
 
+    /// 키보드로 바꾸기 직전: 글씨 칸으로 쓰던 글상자의 커서를 잠깐 놓는다(고른 것은 그대로).
+    /// 커서를 쥔 채 키보드로 바꾸면 화면이 다시 짜이는 동안 키보드가 떴다가 닫힌다(2026-11-26).
+    func prepareKeyboard() {
+        // 지난번 키보드를 띄운 때를 지운다 — 이 resign으로 생기는 '키보드 내려감'을 다시 띄우기로 착각하지 않게.
+        keyboardOpenedAt = nil
+        selectedTextView?.resignFirstResponder()
+    }
+
     /// 키보드로 쓰기 시작: 고른 글상자가 없으면 지금 보이는 곳에 만들고, 아이폰 키보드를 띄운다.
     func focusForKeyboard() {
         keepPosition = false
@@ -416,6 +450,25 @@ final class PageCanvasView: UIView, PKCanvasViewDelegate, UITextViewDelegate, UI
         }
         applyInputView()
         selectedTextView?.becomeFirstResponder()
+        keyboardOpenedAt = Date()
+        keyboardRetried = false
+    }
+
+    /// 키보드를 띄운 때. 그 뒤 1.5초 안에 키보드가 저절로 내려가면 한 번 더 띄운다.
+    private var keyboardOpenedAt: Date?
+    private var keyboardRetried = false
+
+    @objc private func keyboardDidHide() {
+        // 앱이 뒤로 가서 내려간 키보드는 다시 띄우지 않는다.
+        guard UIApplication.shared.applicationState == .active,
+              useKeyboard, !keyboardRetried, let opened = keyboardOpenedAt,
+              Date().timeIntervalSince(opened) < 1.5, selectedTextView != nil else { return }
+        keyboardRetried = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            guard let self, self.useKeyboard, let textView = self.selectedTextView else { return }
+            self.applyInputView()
+            textView.becomeFirstResponder()
+        }
     }
 
     /// 커서 앞에 있는 글. 선택된 글상자가 없으면 빈 문자열.
@@ -460,14 +513,61 @@ final class PageCanvasView: UIView, PKCanvasViewDelegate, UITextViewDelegate, UI
 
     /// 글이 `old` 와 꼭 같은 글상자를 `new` 로 바꾼다(음성 메모 안내문 → 녹음으로 다시 받아 적은 글).
     /// 보던 자리와 커서는 그대로 둔다. 그런 글상자가 없으면 false.
+    /// 올가미로 고른 글상자의 글을 앱이 바꾸기 전에 고르기를 푼다 — 고른 글자 범위(NSRange)가 옛 글 기준이라
+    /// 그대로 끌거나 지우면 범위를 넘어 앱이 꺼지거나 엉뚱한 글자가 떼어짐(검토 2026-11-26).
+    private func releaseLasso(touching id: UUID) {
+        if lassoPartial[id] != nil || lassoItems.contains(id) {
+            clearLasso()
+        }
+    }
+
     func replaceTextItem(_ old: String, with new: String) -> Bool {
         guard let index = note.texts.firstIndex(where: { $0.text == old }) else { return false }
         let id = note.texts[index].id
+        releaseLasso(touching: id)
         note.texts[index].text = new
         textViews[id]?.attributedText = NSAttributedString(string: new, attributes: Self.textAttributes)
         layoutText(id)
         resetUndoHistory()
         commit()
+        return true
+    }
+
+    /// 글씨 칸 글이 시작한 자리: 고른 글상자와, 커서 앞에 있는 `text` 의 첫 글자 위치(UTF-16).
+    /// 커서 앞이 `text` 로 끝나지 않으면 nil.
+    func sessionAnchor(before text: String) -> (id: UUID, location: Int)? {
+        guard let id = selectedID, let textView = textViews[id] else { return nil }
+        let cursor = textView.selectedRange.location
+        let length = (text as NSString).length
+        let all = textView.text as NSString
+        guard cursor >= length, cursor <= all.length,
+              all.substring(with: NSRange(location: cursor - length, length: length)) == text else { return nil }
+        return (id, cursor - length)
+    }
+
+    /// 글상자 `id` 의 `location` 자리에 있는 `old` 를 `new` 로 바꾼다 — 커서를 옮긴 뒤 늦게 온 손글씨 결과를
+    /// 쓰던 원래 자리에 넣으려고(재검토 2026-11-26). 그 자리 글이 `old` 가 아니면(그새 고쳤거나 글상자가 없어짐) false.
+    func replaceText(in id: UUID, at location: Int, old: String, with new: String) -> Bool {
+        // 키보드로 한글을 조합하는 중이면 건드리지 않는다(조합이 깨짐).
+        guard let textView = textViews[id], textView.markedTextRange == nil else { return false }
+        let all = textView.text as NSString
+        let range = NSRange(location: location, length: (old as NSString).length)
+        guard location >= 0, NSMaxRange(range) <= all.length, all.substring(with: range) == old else { return false }
+        releaseLasso(touching: id)
+        // 커서가 바꾼 곳보다 뒤에 있으면 늘어난(줄어든) 글자 수만큼 같이 옮긴다 — 다음 글이 낱말 한가운데 들어가지 않게.
+        let selection = textView.selectedRange
+        let delta = (new as NSString).length - range.length
+        programmaticEdit = true
+        textView.textStorage.replaceCharacters(in: range,
+                                               with: NSAttributedString(string: new, attributes: Self.textAttributes))
+        if selection.location >= NSMaxRange(range) {
+            let moved = max(0, min(selection.location + delta, (textView.text as NSString).length))
+            textView.selectedRange = NSRange(location: moved, length: 0)
+        }
+        programmaticEdit = false
+        textViewDidChange(textView)
+        // 앱이 글을 직접 바꿨으므로 옛 되돌리기 기록을 버린다(↶가 엉뚱한 범위에 적용되지 않게).
+        resetUndoHistory()
         return true
     }
 
@@ -547,6 +647,10 @@ final class PageCanvasView: UIView, PKCanvasViewDelegate, UITextViewDelegate, UI
     }
 
     func deleteSelected() {
+        // 올가미로 끄는 도중(획을 빼 둔 상태)에는 획 번호가 안 맞아 엉뚱한 것을 지우므로 하지 않는다(재검토 2026-11-26).
+        if lassoMoving {
+            return
+        }
         if hasLassoSelection {
             splitPartialSelections()
             lassoItems.forEach(removeItem)
@@ -567,7 +671,7 @@ final class PageCanvasView: UIView, PKCanvasViewDelegate, UITextViewDelegate, UI
         guard let id = selectedID else { return }
         removeItem(id)
         selectedID = nil
-        handle.isHidden = true
+        hideHandles()
         onSelectionChange?(false)
         commit()
     }
@@ -644,20 +748,46 @@ final class PageCanvasView: UIView, PKCanvasViewDelegate, UITextViewDelegate, UI
                                  azimuth: sample.azimuth, altitude: sample.altitude)
         }
         let path = PKStrokePath(controlPoints: controlPoints, creationDate: stroke.path.creationDate)
-        return PKStroke(ink: stroke.ink, path: path)
+        // 새 획을 만들지 않고 원래 획을 고쳐 쓴다 — ↶(되돌리기)가 "방금 그은 그 획"을 찾아 지울 수 있게(1판 검토 2026-11-26).
+        // 점은 이미 transform을 적용한 자리로 만들었으므로 transform은 비운다.
+        var straight = stroke
+        straight.path = path
+        straight.transform = .identity
+        return straight
     }
 
     // MARK: - 선택·이동·크기
 
+    /// 옮기기 끌기(movePan)가 처음 닿은 자리(종이 기준)
+    private var panTouchStart: CGPoint?
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        if gestureRecognizer === movePan {
+            panTouchStart = touch.location(in: underlay)
+        }
+        return true
+    }
+
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         if gestureRecognizer === movePan {
-            // 그냥 끌어서 옮기는 것은 사진만. 글상자 위에서 밀면 노트가 스크롤된다.
-            guard let id = selectedID, let view = imageViews[id] else { return false }
-            return view.frame.insetBy(dx: -20, dy: -20).contains(gestureRecognizer.location(in: underlay))
+            // 사진은 그냥 끌어서 옮긴다. 글상자는 왼쪽 위 손잡이를 잡았을 때만 — 글 위에서 밀면 노트가 스크롤된다.
+            guard let id = selectedID else { return false }
+            // 끌기가 알아챈 때의 자리가 아니라 처음 닿은 자리로 잰다(몇 pt 끈 뒤라 손잡이에서 벗어나 보이지 않게, 검토 2026-11-26).
+            // 처음 닿은 자리는 shouldReceive 에서 받아 둔다(이 때의 translation 값은 보장되지 않음 — 재검토).
+            let point = panTouchStart ?? gestureRecognizer.location(in: underlay)
+            if let view = imageViews[id] {
+                return view.frame.insetBy(dx: -20, dy: -20).contains(point)
+            }
+            guard textViews[id] != nil else { return false }
+            return isOnKnob(point)
         }
         if gestureRecognizer === moveHold {
-            guard let id = selectedID, let view = textViews[id] else { return false }
-            return view.frame.insetBy(dx: -20, dy: -20).contains(gestureRecognizer.location(in: underlay))
+            // 글 위를 꾹 누르면 돋보기. 손잡이 위에서는 시작하지 않는다(손잡이는 옮기기).
+            let point = gestureRecognizer.location(in: underlay)
+            if isOnKnob(point) {
+                return false
+            }
+            return hitText(at: point) != nil
         }
         if gestureRecognizer === pinch {
             guard let id = selectedID else { return false }
@@ -845,6 +975,8 @@ final class PageCanvasView: UIView, PKCanvasViewDelegate, UITextViewDelegate, UI
         lassoPicked = all.enumerated().filter { picked.contains($0.offset) }.map { $0.element }
         lassoRest = all.enumerated().filter { !picked.contains($0.offset) }.map { $0.element }
 
+        // 끄는 도중에 풀리면 획 순서까지 그대로 되돌리려고 처음 그림을 남겨 둔다(펜·형광펜 겹침 순서, 재검토 2026-11-26).
+        lassoOriginal = canvas.drawing
         let pickedDrawing = PKDrawing(strokes: lassoPicked)
         let rect = pickedDrawing.bounds.insetBy(dx: -4, dy: -4)
         var image: UIImage?
@@ -886,6 +1018,7 @@ final class PageCanvasView: UIView, PKCanvasViewDelegate, UITextViewDelegate, UI
             lassoStrokes = Array(lassoRest.count..<(lassoRest.count + moved.count))
             ghost.removeFromSuperview()
             lassoGhost = nil
+            lassoOriginal = nil
             lassoPicked = []
             lassoRest = []
         }
@@ -909,12 +1042,15 @@ final class PageCanvasView: UIView, PKCanvasViewDelegate, UITextViewDelegate, UI
 
     private func clearLasso() {
         // 끄는 도중(고른 획을 잠시 빼 둔 상태)에 불리면 빼 둔 획을 되돌려 놓는다 — 안 그러면 그 필기가 사라진다(2026-11-21).
-        if lassoMoving, lassoGhost != nil {
-            canvas.drawing = PKDrawing(strokes: lassoRest + lassoPicked)
-            note.drawing = canvas.drawing.dataRepresentation()
-            lassoPicked = []
-            lassoRest = []
+        if lassoMoving {
+            if lassoGhost != nil {
+                canvas.drawing = lassoOriginal ?? PKDrawing(strokes: lassoRest + lassoPicked)
+                note.drawing = canvas.drawing.dataRepresentation()
+                lassoPicked = []
+                lassoRest = []
+            }
             // 끌던 글상자·사진도 저장된 제자리로 되돌린다(화면과 저장 내용이 어긋나지 않게).
+            // 필기 없이 글·사진만 끌던 때도 같다(전엔 필기가 있을 때만 되돌렸음, 검토 2026-11-26).
             for id in lassoItems {
                 if note.texts.contains(where: { $0.id == id }) {
                     layoutText(id)
@@ -922,6 +1058,8 @@ final class PageCanvasView: UIView, PKCanvasViewDelegate, UITextViewDelegate, UI
                     imageViews[id]?.frame = CGRect(x: item.x, y: item.y, width: item.width, height: item.height)
                 }
             }
+            // 끌기 시작할 때 글 일부를 떼어 새 글상자로 나눴으므로(splitPartialSelections) 옛 되돌리기 기록을 버린다.
+            resetUndoHistory()
         }
         let hadSelection = hasLassoSelection
         lassoPath = nil
@@ -932,6 +1070,7 @@ final class PageCanvasView: UIView, PKCanvasViewDelegate, UITextViewDelegate, UI
         lassoMoving = false
         lassoGhost?.removeFromSuperview()
         lassoGhost = nil
+        lassoOriginal = nil
         if hadSelection {
             onSelectionChange?(false)
         }
@@ -943,8 +1082,12 @@ final class PageCanvasView: UIView, PKCanvasViewDelegate, UITextViewDelegate, UI
             clearLasso()
             return
         }
-        onTap?()
         let point = gesture.location(in: underlay)
+        // 손잡이를 톡 누른 것은 아무 일도 안 한다(전엔 글상자 밖이라 고르기가 풀리고 빈 글상자는 지워졌음, 검토 2026-11-26).
+        if isOnKnob(point) {
+            return
+        }
+        onTap?()
         if let id = hitItem(at: point) {
             select(id)
             if let textView = textViews[id],
@@ -985,28 +1128,62 @@ final class PageCanvasView: UIView, PKCanvasViewDelegate, UITextViewDelegate, UI
         }
     }
 
-    /// 고른 글상자를 꾹 누른 뒤 끌면 옮긴다. 옮기는 동안은 노트가 스크롤되지 않는다.
+    /// 글 위를 꾹 누르면 아이폰처럼 돋보기가 뜨고, 누른 채 움직이는 동안 커서가 손가락을 따라간다.
+    /// 손을 떼면 그 자리에 커서가 남아, 글씨 칸·키보드·마이크로 쓴 글이 거기 들어간다. 그동안 노트는 스크롤되지 않는다.
     @objc private func handleHold(_ gesture: UILongPressGestureRecognizer) {
-        let finished = gesture.state == .ended || gesture.state == .cancelled || gesture.state == .failed
-        if finished {
-            canvas.isScrollEnabled = true
-        }
-        guard let id = selectedID, let view = textViews[id] else { return }
         let point = gesture.location(in: underlay)
         switch gesture.state {
         case .began:
-            dragStart = view.frame
-            holdStart = point
+            guard let id = hitText(at: point), let textView = textViews[id] else { return }
+            // 글씨 칸에 쓰던 글을 먼저 확정한다(페이지를 누를 때와 같게) — 안 그러면 다음 인식이 새 커서 앞 글을 바꿔 씀.
+            onTap?()
+            keepPosition = false
+            // 이미 고른 글상자여도 늘 부른다 — 커서를 다시 쥐게(제목란을 누른 뒤 등). 같은 것이면 풀지 않는다.
+            select(id)
+            loupeTextID = id
             canvas.isScrollEnabled = false
+            let caret = placeCursor(in: textView, at: point)
+            loupe = UITextLoupeSession.begin(at: CGPoint(x: caret.midX, y: caret.midY),
+                                             fromSelectionWidgetView: nil, in: textView)
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
         case .changed:
-            view.frame.origin = CGPoint(x: dragStart.minX + point.x - holdStart.x,
-                                        y: max(0, dragStart.minY + point.y - holdStart.y))
-        case .ended, .cancelled:
-            storeFrame(id, view.frame)
+            guard let id = loupeTextID, let textView = textViews[id] else { return }
+            let caret = placeCursor(in: textView, at: point)
+            loupe?.move(to: CGPoint(x: underlay.convert(point, to: textView).x, y: caret.midY),
+                        withCaretRect: caret, trackingCaret: true)
         default:
-            break
+            // 끝·취소·실패: 돋보기를 닫고 스크롤을 되돌린다.
+            loupe?.invalidate()
+            loupe = nil
+            loupeTextID = nil
+            canvas.isScrollEnabled = true
         }
+    }
+
+    /// 손가락 자리(종이 기준)에 가장 가까운 글자 사이에 커서를 놓고, 커서 사각형(글상자 기준)을 돌려준다.
+    @discardableResult
+    private func placeCursor(in textView: UITextView, at point: CGPoint) -> CGRect {
+        let local = underlay.convert(point, to: textView)
+        guard let position = textView.closestPosition(to: local) else { return .zero }
+        textView.selectedTextRange = textView.textRange(from: position, to: position)
+        return textView.caretRect(for: position)
+    }
+
+    /// 이 자리(종이 기준)가 글상자 옮기기 손잡이 위인지. 손잡이는 확대 배율과 상관없이 화면에서 같은 크기라
+    /// 잡는 거리도 화면 기준 20pt로 잰다.
+    private func isOnKnob(_ point: CGPoint) -> Bool {
+        guard !moveKnob.isHidden else { return false }
+        // 고른 글상자의 글자 위는 손잡이로 보지 않는다 — 글 위 누르기·꾹 누르기(돋보기)가 손잡이에 먹히지 않게.
+        if let id = selectedID, let view = textViews[id], view.frame.insetBy(dx: 0, dy: 2).contains(point) {
+            return false
+        }
+        let reach = Self.knobReach / max(canvas.zoomScale, 0.01)
+        return hypot(point.x - moveKnob.center.x, point.y - moveKnob.center.y) < reach
+    }
+
+    /// 이 자리에 있는 글상자(조금 넉넉하게). 사진은 보지 않는다.
+    private func hitText(at point: CGPoint) -> UUID? {
+        note.texts.last(where: { textViews[$0.id]?.frame.insetBy(dx: -6, dy: -6).contains(point) == true })?.id
     }
 
     @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
@@ -1064,7 +1241,7 @@ final class PageCanvasView: UIView, PKCanvasViewDelegate, UITextViewDelegate, UI
     private func deselect() {
         guard let id = selectedID else { return }
         selectedID = nil
-        handle.isHidden = true
+        hideHandles()
         if let view = itemView(id) {
             view.layer.borderWidth = 0
         }
@@ -1228,6 +1405,12 @@ final class PageCanvasView: UIView, PKCanvasViewDelegate, UITextViewDelegate, UI
             view.center = .zero
             view.transform = CGAffineTransform(scaleX: scale, y: scale)
         }
+        // 글상자 손잡이는 확대해도 화면에서 같은 크기로(작게 줄면 잡기 어렵고, 크게 늘면 글을 가림).
+        let inverse = 1 / max(scale, 0.01)
+        moveKnob.transform = CGAffineTransform(scaleX: inverse, y: inverse)
+        if selectedID != nil {
+            layoutHandle()
+        }
         // 축소해서 종이가 화면보다 좁아지면 가운데에 둔다.
         let side = max(0, (canvas.bounds.width - scaled.width) / 2)
         if canvas.contentInset.left != side {
@@ -1260,16 +1443,46 @@ final class PageCanvasView: UIView, PKCanvasViewDelegate, UITextViewDelegate, UI
         let width = isBoard ? 600 : max(60, bounds.width - item.x - 12)
         let fitted = textView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
         textView.frame = CGRect(x: item.x, y: item.y, width: width, height: max(Self.lineHeight, fitted.height))
+        // 글이 늘어 글상자가 길어지면 아래쪽 손잡이도 따라 내려가게(안 그러면 새 줄 글자를 덮고 잡을 수도 없음, 검토 2026-11-26).
+        if id == selectedID {
+            layoutHandle()
+        }
     }
 
+    /// 사진: 오른쪽 아래 크기 손잡이 / 글상자: 왼쪽 위 옮기기 손잡이(2026-11-26).
     private func layoutHandle() {
-        guard let id = selectedID, let view = imageViews[id] else {
-            handle.isHidden = true
+        guard let id = selectedID else {
+            hideHandles()
             return
         }
-        handle.center = CGPoint(x: view.frame.maxX, y: view.frame.maxY)
-        handle.isHidden = false
-        underlay.bringSubviewToFront(handle)
+        if let view = imageViews[id] {
+            moveKnob.isHidden = true
+            handle.center = CGPoint(x: view.frame.maxX, y: view.frame.maxY)
+            handle.isHidden = false
+            underlay.bringSubviewToFront(handle)
+        } else if let view = textViews[id] {
+            handle.isHidden = true
+            // 첫 줄 글자 위가 아니라 그 위쪽에 둔다(첫 글자 꾹 누르기 = 돋보기가 되게). 종이 끝에서는 화면 안으로.
+            // 손잡이는 화면에서 늘 같은 크기라 떨어진 거리도 화면 기준으로(확대 배율로 나눔, 검토 2026-11-26).
+            let inverse = 1 / max(canvas.zoomScale, 0.01)
+            // 위에 자리가 없으면(맨 윗줄 글상자) 첫 글자를 덮지 않게 왼쪽 바깥, 거기도 없으면 글상자 아래로(검토 2026-11-26).
+            var center = CGPoint(x: view.frame.minX - 4 * inverse, y: view.frame.minY - 12 * inverse)
+            if center.y < 11 * inverse {
+                center = view.frame.minX >= 26 * inverse
+                    ? CGPoint(x: view.frame.minX - 13 * inverse, y: view.frame.minY + Self.lineHeight / 2)
+                    : CGPoint(x: view.frame.minX + 11 * inverse, y: view.frame.maxY + 12 * inverse)
+            }
+            moveKnob.center = CGPoint(x: max(11 * inverse, center.x), y: center.y)
+            moveKnob.isHidden = false
+            underlay.bringSubviewToFront(moveKnob)
+        } else {
+            hideHandles()
+        }
+    }
+
+    private func hideHandles() {
+        handle.isHidden = true
+        moveKnob.isHidden = true
     }
 
     private func applyInputView() {

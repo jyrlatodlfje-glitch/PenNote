@@ -333,7 +333,9 @@ final class Transcriber: ObservableObject {
             while true {
                 // 취소되면 바로 빠진다(한 번 더 알려 다음 단계 글을 덮지 않게).
                 do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch { break }
-                let done = min(max(pipe.progress.fractionCompleted, 0), 1)
+                // 진행 값이 NaN이면 Int(NaN)에서 앱이 꺼지므로 막는다(검토 2026-11-26).
+                let raw = pipe.progress.fractionCompleted
+                let done = raw.isFinite ? min(max(raw, 0), 1) : 0
                 self?.report(0.05 + (share - 0.05) * done, "글자로 바꾸는 중 \(Int(done * 100))% (느린 방식)")
             }
         }

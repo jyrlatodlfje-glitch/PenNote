@@ -14,15 +14,29 @@ struct NoteListView: View {
     var body: some View {
         navigation
             // 음성 메모는 ＋ 메뉴에서든 단축어에서든 시작하면 이 화면이 뜨고, 저장하면 그 노트를 연다.
-            .sheet(isPresented: Binding(get: { voiceMemo.memo != nil }, set: { _ in }), onDismiss: {
+            // 숨겨서 받는 동안은 화면을 띄우지 않는다(노트 위쪽 작은 회색 점만, 2026-11-26).
+            .sheet(isPresented: Binding(get: { voiceMemo.memo != nil && !voiceMemo.hidden }, set: { _ in }), onDismiss: {
                 if let id = voiceMemo.savedNoteID {
                     voiceMemo.savedNoteID = nil
-                    path.append(.note(id))
+                    // 그 노트가 이미 열려 있으면 하나 더 쌓지 않고 그 화면까지 돌아간다(옛 사본 화면이 덮어쓰지 않게, 검토 2026-11-26).
+                    if let index = path.lastIndex(of: .note(id)) {
+                        path.removeSubrange((index + 1)...)
+                    } else {
+                        path.append(.note(id))
+                    }
                 }
             }) {
                 if let memo = voiceMemo.memo {
                     VoiceMemoView(memo: memo)
                 }
+            }
+            .alert("음성 메모 저장", isPresented: Binding(
+                get: { voiceMemo.savedMessage != nil },
+                set: { if !$0 { voiceMemo.savedMessage = nil } }
+            )) {
+                Button("확인", role: .cancel) {}
+            } message: {
+                Text(voiceMemo.savedMessage ?? "")
             }
     }
 
@@ -64,6 +78,8 @@ struct NoteBrowser: View {
     @State private var bookMode = false
     @State private var importing = false
     @State private var importFailed = false
+    @State private var memoBlocked = false
+    @State private var deleteBlocked = false
 
     enum Prompt {
         case newFolder
@@ -120,7 +136,13 @@ struct NoteBrowser: View {
                 }
                 .onDelete { offsets in
                     // 바로 지우지 않고 묻는다 — 사진·녹음까지 되살릴 수 없게 지워지므로(2026-11-21).
-                    notesToDelete = offsets.map { notes[$0].id }
+                    // 받아 적는 중인 음성 메모 노트는 묻기 전에 막는다(재검토 2026-11-26).
+                    let recording = VoiceMemoCenter.shared.memo?.noteID
+                    let ids = offsets.map { notes[$0].id }
+                    if ids.contains(where: { $0 == recording }) {
+                        deleteBlocked = true
+                    }
+                    notesToDelete = ids.filter { $0 != recording }
                 }
             } header: {
                 if showsFolders {
@@ -139,6 +161,7 @@ struct NoteBrowser: View {
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "제목·글자 검색")
         .toolbar {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
+                HiddenMemoButton()
                 if folderID == nil {
                     Button {
                         ask(.newFolder, text: "")
@@ -153,7 +176,15 @@ struct NoteBrowser: View {
                         Label("노트", systemImage: "note.text")
                     }
                     Button {
-                        VoiceMemoCenter.shared.start(folderID: folderID)
+                        // 숨겨서 받는 메모가 이미 돌고 있으면 그 화면을 보여 준다(새로 켜지지 않음).
+                        if !VoiceMemoCenter.shared.start(folderID: folderID) {
+                            if VoiceMemoCenter.shared.memo != nil {
+                                VoiceMemoCenter.shared.hidden = false
+                            } else {
+                                // 노트 마이크·녹음이 켜져 있어 안 켜졌을 때 버튼이 먹지 않는 것처럼 보이지 않게(검토 2026-11-26).
+                                memoBlocked = true
+                            }
+                        }
                     } label: {
                         Label("음성 메모", systemImage: "waveform")
                     }
@@ -219,7 +250,15 @@ struct NoteBrowser: View {
                                                  set: { if !$0 { notesToDelete = [] } }),
                             titleVisibility: .visible) {
             Button("삭제", role: .destructive) {
-                let ids = notesToDelete
+                // 지금 받아 적는 음성 메모 노트는 지우지 않는다 — 지우면 쓰는 중인 소리 파일까지 사라짐(검토 2026-11-26).
+                let recording = VoiceMemoCenter.shared.memo?.noteID
+                let ids = notesToDelete.filter { $0 != recording }
+                if ids.count != notesToDelete.count {
+                    // 선택 창이 닫히는 중엔 알림 창이 안 뜰 수 있어 조금 뒤에.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                        deleteBlocked = true
+                    }
+                }
                 notesToDelete = []
                 ids.forEach { store.delete($0) }
             }
@@ -229,6 +268,16 @@ struct NoteBrowser: View {
         }
         .alert("불러오지 못했습니다", isPresented: $importFailed) {
             Button("확인", role: .cancel) {}
+        }
+        .alert("받아 적는 중인 음성 메모입니다", isPresented: $deleteBlocked) {
+            Button("확인", role: .cancel) {}
+        } message: {
+            Text("이 노트는 지우지 않았습니다. 음성 메모를 멈추고 저장한 뒤에 지워 주세요.")
+        }
+        .alert("음성 메모를 켜지 않았습니다", isPresented: $memoBlocked) {
+            Button("확인", role: .cancel) {}
+        } message: {
+            Text("노트의 마이크나 녹음이 켜져 있습니다. 그것을 멈춘 뒤 다시 눌러 주세요.")
         }
         .alert(prompt?.title ?? "", isPresented: $showPrompt) {
             TextField(prompt?.placeholder ?? "이름", text: $promptText)
@@ -312,7 +361,12 @@ struct NoteBrowser: View {
                 Label("폴더로 이동", systemImage: "folder")
             }
             Button(role: .destructive) {
-                notesToDelete = [note.id]
+                if note.id == VoiceMemoCenter.shared.memo?.noteID {
+                    // 메뉴가 닫히는 중엔 알림 창이 안 뜰 수 있어 조금 뒤에.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { deleteBlocked = true }
+                } else {
+                    notesToDelete = [note.id]
+                }
             } label: {
                 Label("삭제", systemImage: "trash")
             }

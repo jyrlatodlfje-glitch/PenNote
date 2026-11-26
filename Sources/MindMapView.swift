@@ -82,7 +82,9 @@ struct MindMapEditorView: View {
                     Image(systemName: "chevron.left")
                 }
             }
-            ToolbarItem(placement: .navigationBarTrailing) {
+            // 숨긴 음성 메모의 작은 회색 점(숨겨서 받는 중일 때만 보임, 2026-11-26) — ⋯ 메뉴와 한 묶음으로(빈 칸이 안 생기게).
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                HiddenMemoButton()
                 Menu {
                     Button {
                         share(BoardExport.mindMapPDF(root), "pdf")

@@ -431,7 +431,9 @@ enum BookScan {
             for x in 0..<width {
                 let gxPosition = Double(x) / Double(width - 1) * Double(gridX)
                 let gx = min(gridX - 1, Int(gxPosition))
-                let moved = rowShift[gx] + (rowShift[gx + 1] - rowShift[gx]) * (gxPosition - Double(gx))
+                let shift = rowShift[gx] + (rowShift[gx + 1] - rowShift[gx]) * (gxPosition - Double(gx))
+                // 맞춤 계산이 무한대·NaN을 내면 Int()에서 앱이 꺼지므로 그 점은 옮기지 않는다(검토 2026-11-26).
+                let moved = shift.isFinite ? shift : 0
                 let sourceY = min(max(Double(y) + moved, 0), Double(height - 1))
                 let top = min(height - 2, Int(sourceY))
                 let ratio = sourceY - Double(top)

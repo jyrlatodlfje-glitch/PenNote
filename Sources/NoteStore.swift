@@ -263,6 +263,7 @@ final class NoteStore: ObservableObject {
 
     private struct OpenPage {
         weak var page: PageController?
+        var attachedAt = Date()
     }
     private var openPages: [UUID: OpenPage] = [:]
 
@@ -319,6 +320,13 @@ final class NoteStore: ObservableObject {
         }
     }
 
+    /// 노트 화면이 등록은 됐는데 종이가 아직 안 붙은(막 열리는) 중인지.
+    /// 등록한 지 3초 안에만 "막 열리는 중"으로 본다 — 화면을 닫은 뒤 남은 등록 때문에 중간 저장이 영영 멈추지 않게.
+    private func isOpening(_ id: UUID) -> Bool {
+        guard let open = openPages[id], let page = open.page else { return false }
+        return !page.isAttached && Date().timeIntervalSince(open.attachedAt) < 3
+    }
+
     /// 지금 이 노트를 보여 주는 종이(없으면 nil).
     func openPage(for id: UUID) -> PageController? {
         guard let page = openPages[id]?.page, page.isAttached else { return nil }
@@ -327,22 +335,95 @@ final class NoteStore: ObservableObject {
 
     /// 노트 안에서 글 `old` 와 꼭 같은 글상자를 `new` 로 바꾼다. 그런 글상자가 없으면
     /// (회원님이 그새 고쳤으면) 지우지 않고 `header` + `new` 를 맨 아래에 덧붙인다.
-    func replaceText(_ old: String, with new: String, orAppendWith header: String, in id: UUID) {
+    /// 바꿨으면 true, 덧붙였으면(또는 노트가 없으면) false.
+    @discardableResult
+    func replaceText(_ old: String, with new: String, orAppendWith header: String, in id: UUID) -> Bool {
         if let page = openPage(for: id) {
             if !page.replaceText(old, with: new) {
                 page.appendBlock(header + new, follow: false)
+                return false
             }
-            return
+            return true
         }
-        guard var note = notes.first(where: { $0.id == id }) else { return }
+        guard var note = notes.first(where: { $0.id == id }) else { return false }
         guard let index = note.texts.firstIndex(where: { $0.text == old }) else {
             appendText(header + new, to: id)
-            return
+            return false
         }
-        pendingEdits[id, default: []].append(.replace(old: old, new: new, header: header))
+        recordPendingReplace(old, new, header: header, in: id)
         note.texts[index].text = new
         note.modified = Date()
         update(note)
+        return true
+    }
+
+    /// 화면이 열릴 때 다시 넣을 "바꾸기" 기록을 남긴다. 앞 기록이 이어지면(앞의 new == 지금의 old) 하나로 합쳐
+    /// "처음 글 → 마지막 글" 한 개만 둔다 — 안 합치면 화면을 열 때 지난 글들이 "[받아 적은 글]"로 줄줄이 덧붙는다
+    /// (10초마다 중간 저장 = 2시간 회의 720개, 멈출 때 한 번 더, 검토 2026-11-26).
+    private func recordPendingReplace(_ old: String, _ new: String, header: String, in id: UUID) {
+        var edits = pendingEdits[id] ?? []
+        // 앞에 "덧붙이기" 기록(quietlyAppend)이 이 글이면, 그 덧붙이기를 마지막 글로 바꿔 둔다
+        // (안 그러면 화면을 열 때 지난 글이 따로 또 덧붙음, 재검토 2026-11-26).
+        if let appended = edits.lastIndex(where: { edit in
+            if case let .append(text) = edit { return text == old }
+            return false
+        }) {
+            edits[appended] = .append(new)
+            pendingEdits[id] = edits
+            return
+        }
+        var firstOld = old
+        if let previous = edits.lastIndex(where: { edit in
+            if case let .replace(_, earlierNew, _) = edit { return earlierNew == old }
+            return false
+        }) {
+            if case let .replace(earlierOld, _, _) = edits[previous] {
+                firstOld = earlierOld
+            }
+            edits.remove(at: previous)
+        }
+        edits.append(.replace(old: firstOld, new: new, header: header))
+        pendingEdits[id] = edits
+    }
+
+    /// 음성 메모 중간 저장(2026-11-26): 받아 적는 동안 노트 글을 조용히 고쳐 둔다 — 앱이 꺼져도 글이 남게.
+    /// 글상자 글이 `old`와 꼭 같을 때만 바꾼다. 바꿨으면 true.
+    /// 노트가 화면에 열려 있으면 건너뛴다 — 열린 종이를 10초마다 고치면 되돌리기 기록이 지워지고 커서가 흔들림
+    /// (검토 2026-11-26). 그동안의 글은 멈출 때 열린 종이에 넣는다(replaceText).
+    /// 목록 순서·고친 날짜는 바꾸지 않는다(10초마다 목록 줄이 자리를 바꾸지 않게). 마지막 저장(stop)이 날짜를 올린다.
+    @discardableResult
+    func quietlyReplace(_ old: String, with new: String, in id: UUID) -> Bool {
+        // 화면이 막 열리는 틈(등록됐지만 종이가 아직 안 붙음)도 건너뛴다 — 그 틈에 고치면 글이 두 번 들어갈 수 있음(재검토 2026-11-26).
+        if openPage(for: id) != nil || isOpening(id) {
+            return false
+        }
+        guard let index = notes.firstIndex(where: { $0.id == id }),
+              let textIndex = notes[index].texts.firstIndex(where: { $0.text == old }) else { return false }
+        var note = notes[index]
+        note.texts[textIndex].text = new
+        // 노트 화면이 막 열리는 틈(사본은 옛것, 아직 등록 전)에 들어온 글도 화면에 다시 넣게 남겨 둔다.
+        recordPendingReplace(old, new, header: "[받아 적은 글]\n", in: id)
+        notes[index] = note
+        write(note)
+        return true
+    }
+
+    /// 음성 메모 중간 저장에서, 회원님이 받아 적은 글상자를 고쳐 둬 바꿀 곳을 못 찾았을 때: 맨 아래에 새 글상자로
+    /// 한 번 덧붙인다(그 뒤 중간 저장은 이 글상자를 바꿈). 노트가 열려 있거나 없으면 false. 목록 순서는 그대로.
+    /// (안 하면 그 뒤 회의 끝까지 중간 저장이 조용히 멈췄음 — 재검토 2026-11-26)
+    @discardableResult
+    func quietlyAppend(_ text: String, to id: UUID) -> Bool {
+        guard openPage(for: id) == nil, !isOpening(id), let index = notes.firstIndex(where: { $0.id == id }) else { return false }
+        var note = notes[index]
+        let line = PageCanvasView.lineHeight
+        let textBottom = note.texts.map { $0.y + CGFloat($0.text.components(separatedBy: "\n").count + 2) * line }.max() ?? 0
+        let imageBottom = note.images.map { $0.y + $0.height }.max() ?? 0
+        note.texts.append(TextItem(x: 16, y: max(textBottom, imageBottom) + line * 1.5, text: text))
+        // 노트 화면이 막 열리는 틈에 옛 사본이 이 글상자를 덮지 않게 다시 넣기 기록도 남긴다(재검토 2026-11-26).
+        pendingEdits[id, default: []].append(.append(text))
+        notes[index] = note
+        write(note)
+        return true
     }
 
     /// 노트의 맨 아래에 글상자를 하나 덧붙인다 (음성 입력을 녹음으로 다시 받아 적은 글).

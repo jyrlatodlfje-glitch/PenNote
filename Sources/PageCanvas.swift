@@ -19,6 +19,13 @@ final class PageController: ObservableObject {
 
     func insert(_ string: String) { view?.insertText(string) }
     func focusForKeyboard() { view?.focusForKeyboard() }
+    func prepareKeyboard() { view?.prepareKeyboard() }
+    /// 커서 앞 `text` 가 시작하는 자리(고른 글상자 + 위치). 고른 글상자가 없거나 맞지 않으면 nil.
+    func sessionAnchor(before text: String) -> (id: UUID, location: Int)? { view?.sessionAnchor(before: text) }
+    /// 글상자 `id` 의 `location` 에 있는 `old` 를 `new` 로 바꾼다(커서와 상관없이). 안 맞으면 false.
+    func replaceText(in id: UUID, at location: Int, old: String, with new: String) -> Bool {
+        view?.replaceText(in: id, at: location, old: old, with: new) ?? false
+    }
     func appendBlock(_ string: String, follow: Bool = true) { view?.appendBlock(string, follow: follow) }
     func textBeforeCursor() -> String { view?.textBeforeCursor() ?? "" }
     func backspace() { view?.backspace() }

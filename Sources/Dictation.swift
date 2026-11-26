@@ -1,11 +1,14 @@
 import AVFoundation
 import Speech
+import UIKit
 
 /// 말하는 대로 글자를 내보내는 실시간 음성 입력 (노트 화면 글씨 칸 아래의 마이크).
 /// 화면이 꺼져도 계속 듣는다(백그라운드 오디오). 2026-11-15부터 소리를 노트의 녹음 목록에 파일로도 남겨,
 /// 실시간으로 못 받은 말이 있으면 멈춘 뒤 그 파일로 다시 받아 적을 수 있게 한다.
 final class Dictation: ObservableObject {
     @Published private(set) var isListening = false
+    /// 전화·다른 앱이 마이크를 가져가 잠깐 멈춘 동안 참. 돌려받으면 저절로 다시 듣는다(2026-11-26).
+    @Published private(set) var isPaused = false
     @Published var errorMessage: String?
 
     /// 이번에 듣는 동안 받아 적은 글 전체 (말하는 중인 부분 포함)
@@ -32,6 +35,8 @@ final class Dictation: ObservableObject {
     private let lock = NSLock()
     private var observer: NSObjectProtocol?
     private var routeObserver: NSObjectProtocol?
+    private var activeObserver: NSObjectProtocol?
+    private var watchdog: Timer?
 
     init() {
         // 에어팟을 끼거나 빼면 iOS가 소리 엔진을 멈추고 이 알림을 보낸다. 새 마이크로 다시 건다(2026-11-21).
@@ -39,20 +44,58 @@ final class Dictation: ObservableObject {
                                                                object: engine, queue: .main) { [weak self] _ in
             self?.restartAfterRouteChange()
         }
-        // 전화가 오면 마이크가 멈춘다. 전화가 끝나면 다시 듣는다.
+        // 전화가 오면 마이크가 멈춘다. 전화가 끝나면 다시 듣는다. 한 번에 안 되면 2초마다(watchdog), 앱으로 돌아올 때도 다시.
         observer = NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification,
                                                           object: nil, queue: .main) { [weak self] notification in
             guard let self, self.isListening,
                   let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-                  AVAudioSession.InterruptionType(rawValue: raw) == .ended else { return }
-            try? AVAudioSession.sharedInstance().setActive(true)
-            try? self.engine.start()
+                  let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+            if type == .began {
+                self.isPaused = true
+            } else {
+                self.resume()
+            }
+        }
+        activeObserver = NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification,
+                                                                object: nil, queue: .main) { [weak self] _ in
+            self?.resume()
         }
     }
 
     deinit {
+        watchdog?.invalidate()
+        // 듣던 채로 없어지면(화면이 닫힘) 마이크 쓰는 수를 돌려놓는다.
+        if isListening {
+            AudioResume.micUsers = max(0, AudioResume.micUsers - 1)
+        }
         if let observer { NotificationCenter.default.removeObserver(observer) }
         if let routeObserver { NotificationCenter.default.removeObserver(routeObserver) }
+        if let activeObserver { NotificationCenter.default.removeObserver(activeObserver) }
+    }
+
+    /// 엔진이 멈춰 있으면 소리 세션을 다시 켜고 마이크를 다시 건다. 통화 중이라 실패하면 다음 확인 때 또 한다.
+    private func resume() {
+        guard isListening else { return }
+        guard !engine.isRunning else {
+            isPaused = false
+            return
+        }
+        isPaused = true
+        guard (try? AudioResume.activateRecordingSession()) != nil else { return }
+        let input = engine.inputNode
+        input.removeTap(onBus: 0)
+        // 0Hz면 걸지 않고, 옛 형식이 남았으면 엔진을 비워 새로 읽는다(안 비우면 "잠깐 멈춤"이 영영 안 풀림, 1판 검토).
+        guard let format = try? VoiceMemoSaver.microphoneFormat(of: engine) else { return }
+        // 소리 파일은 처음 형식으로 열려 있어, 형식이 달라졌으면 더 쓰지 않는다(받아 적기는 이어짐).
+        if let file, file.processingFormat.sampleRate != format.sampleRate
+            || file.processingFormat.channelCount != format.channelCount {
+            self.file = nil
+        }
+        installTap(on: input, format: format)
+        engine.prepare()
+        if (try? engine.start()) != nil {
+            isPaused = false
+        }
     }
 
     /// 마이크가 바뀐 뒤 새 형식으로 소리 받기를 다시 걸고 엔진을 켠다.
@@ -60,21 +103,19 @@ final class Dictation: ObservableObject {
     private func restartAfterRouteChange() {
         guard isListening else { return }
         let input = engine.inputNode
-        let format = input.outputFormat(forBus: 0)
-        // 아직 새 마이크가 준비되지 않았으면(0Hz) 다음 알림을 기다린다 — 걸면 앱이 꺼짐.
-        guard (try? VoiceMemoSaver.checkMicrophone(format)) != nil else { return }
-        // 바뀐 직후엔 출력 형식이 실제 마이크 형식과 아직 다를 수 있다 — 다르면 걸 때 앱이 꺼지므로 다음 알림을 기다린다.
-        let hardware = input.inputFormat(forBus: 0)
-        guard hardware.sampleRate == format.sampleRate, hardware.channelCount == format.channelCount else { return }
         // 소리 받기를 먼저 떼어 소리 스레드가 파일에 쓰는 중에 파일을 놓지 않게 한다.
         input.removeTap(onBus: 0)
+        // 새 마이크 형식(0Hz면 다음 알림·2초 확인을 기다림, 옛 형식이 남았으면 엔진을 비워 다시 읽음 — 1판 검토).
+        guard let format = try? VoiceMemoSaver.microphoneFormat(of: engine) else { return }
         if let file, file.processingFormat.sampleRate != format.sampleRate
             || file.processingFormat.channelCount != format.channelCount {
             self.file = nil
         }
         installTap(on: input, format: format)
         engine.prepare()
-        try? engine.start()
+        if (try? engine.start()) != nil {
+            isPaused = false
+        }
     }
 
     private func installTap(on input: AVAudioInputNode, format: AVAudioFormat) {
@@ -104,6 +145,10 @@ final class Dictation: ObservableObject {
     func stop() {
         guard isListening else { return }
         isListening = false
+        AudioResume.micUsers = max(0, AudioResume.micUsers - 1)
+        isPaused = false
+        watchdog?.invalidate()
+        watchdog = nil
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
         file = nil // 파일을 닫는다
@@ -115,7 +160,7 @@ final class Dictation: ObservableObject {
         task?.cancel()
         task = nil
         onText = nil
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        AudioResume.deactivateUnlessMemo()
     }
 
     private var currentRequest: SFSpeechAudioBufferRecognitionRequest? {
@@ -126,18 +171,21 @@ final class Dictation: ObservableObject {
 
     private func begin(locale: String, noteID: UUID?, onText: @escaping (String, Bool) -> Void) {
         guard !isListening else { return }
+        // 음성 메모(숨긴 것 포함)가 마이크를 쓰는 중이면 같이 켜지 않는다 — 켜면 둘 중 하나가 조용히 멈춘다(2026-11-26).
+        guard VoiceMemoCenter.shared.memo == nil else {
+            errorMessage = NoteEditorView.memoBusyMessage
+            return
+        }
         guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: locale)), recognizer.isAvailable else {
             errorMessage = "이 언어의 음성 인식을 지금 사용할 수 없습니다."
             return
         }
         do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth])
-            try session.setActive(true)
+            try AudioResume.activateRecordingSession()
 
             let input = engine.inputNode
-            let format = input.outputFormat(forBus: 0)
-            try VoiceMemoSaver.checkMicrophone(format)
+            // 같은 화면에서 다시 켤 때(이어폰을 바꾼 뒤 등) 옛 형식으로 걸면 앱이 꺼지므로 실제 마이크와 맞춘다(검토 2026-11-26).
+            let format = try VoiceMemoSaver.microphoneFormat(of: engine)
             file = nil
             recordingURL = nil
             if let noteID {
@@ -154,7 +202,7 @@ final class Dictation: ObservableObject {
             file = nil
             // 켜 둔 녹음 세션을 끄지 않으면 음악 같은 다른 앱 소리가 멈춘 채 남는다.
             engine.inputNode.removeTap(onBus: 0)
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            AudioResume.deactivateUnlessMemo()
             errorMessage = "음성 입력을 시작하지 못했습니다: \(error.localizedDescription)"
             return
         }
@@ -167,6 +215,10 @@ final class Dictation: ObservableObject {
         transcript = ""
         quickFailures = 0
         isListening = true
+        AudioResume.micUsers += 1
+        isPaused = false
+        watchdog?.invalidate()
+        watchdog = AudioResume.watchdog { [weak self] in self?.resume() }
         beginTask()
     }
 

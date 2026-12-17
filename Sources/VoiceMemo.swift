@@ -13,6 +13,8 @@ enum VoiceMemoSaver {
     /// 폴더 안에서 겹치지 않는 녹음 파일 이름(노트 녹음 단추도 씀, 2026-11-26).
     static func uniqueRecordingURL(in folder: URL, date: Date) -> URL {
         let formatter = DateFormatter()
+        // 읽을 때(startDate)와 같은 달력·24시간으로 쓴다(검토 2026-12-11).
+        formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd HH.mm.ss"
         let base = formatter.string(from: date)
         // 같은 초에 파일을 또 열면(이어폰을 바로 바꾼 경우 등) 앞 파일을 덮어쓰지 않게 "-2"를 붙인다(2026-11-21).
@@ -72,12 +74,15 @@ enum VoiceMemoSaver {
         let split = sizes.filter { $0.1 > 0 }.count > 1
         // 저장할 때 넣은 글(실시간 글, 비었으면 안내문) — 이 글상자를 찾아 바꾼다.
         let saved = savedText ?? textItem(liveText).text
-        let live = liveText.trimmingCharacters(in: .whitespacesAndNewlines).count
-        LiveTranscriber.transcribeFile(audio, locale: locale) { result in
-            let result = result.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 시각·멈춤 줄은 빼고 말한 글 길이만 견준다(2026-12-11 시각 붙은 줄로 바꾼 뒤).
+        let live = TimedLines.spoken(liveText).trimmingCharacters(in: .whitespacesAndNewlines).count
+        LiveTranscriber.transcribeFileTimed(audio, start: startDate(of: audio), locale: locale) { timed, plain in
+            let plain = plain.trimmingCharacters(in: .whitespacesAndNewlines)
             // 실시간 글이 있었으면 녹음 쪽이 눈에 띄게 길 때만(빠진 말이 있을 때만) 바꾼다 — 노트 마이크와 같은 기준.
-            let enough = live == 0 ? !result.isEmpty : Double(result.count) > Double(live) * 1.2 + 20
+            let enough = live == 0 ? !plain.isEmpty : Double(plain.count) > Double(live) * 1.2 + 20
             guard enough else { return }
+            // 다시 받은 글도 시각 붙은 줄로, 실시간 글의 멈춤·앱 꺼짐 줄은 시각 순서대로 끼워 남긴다.
+            let result = TimedLines.mergeEvents(from: liveText, into: timed.isEmpty ? plain : timed)
             if split || appendOnly {
                 let header = split ? "[녹음으로 다시 받아 적은 글 — 가장 긴 녹음 파일]\n" : "[녹음으로 다시 받아 적은 글 — 마지막 언어로]\n"
                 store.appendText(header + result, to: noteID)
@@ -85,6 +90,19 @@ enum VoiceMemoSaver {
             }
             store.replaceText(saved, with: result, orAppendWith: "[녹음으로 다시 받아 적은 글]\n", in: noteID)
         }
+    }
+
+    /// 소리 파일이 시작된 시각 — 파일 이름("2026-12-11 14.05.32.m4a", 같은 초면 "-2" 붙음)에서 읽는다.
+    /// 못 읽으면 파일 만든 시각.
+    static func startDate(of url: URL) -> Date {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd HH.mm.ss"
+        let name = url.deletingPathExtension().lastPathComponent
+        if let date = formatter.date(from: String(name.prefix(19))) {
+            return date
+        }
+        return (try? url.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? Date()
     }
 
     /// 소리 받기를 걸 형식. 엔진을 다시 쓸 때(이어폰을 바꾼 뒤 등) 옛 형식이 남아 실제 마이크와 다르면,
@@ -173,7 +191,16 @@ enum AudioResume {
 /// 아이폰 마이크로 하는 음성 메모: 말하는 대로 글자가 보이고, 소리 파일도 남긴다.
 /// 화면이 꺼져도 계속된다(백그라운드 오디오). 전화가 오면 멈췄다가 끊으면 이어서 받는다.
 final class PhoneVoiceMemo: ObservableObject {
+    /// 화면에 보이는 글(시각 붙은 줄). 화면을 자주 다시 그리지 않게 0.3초(화면이 꺼져 있으면 5초)에 한 번만 바꾼다.
     @Published private(set) var text = ""
+    /// 가장 새 글(시각 붙은 줄) — 저장·중간 저장은 늘 이것을 쓴다.
+    private(set) var latestText = ""
+    private var lastPublish = Date.distantPast
+    private var publishScheduled = false
+    /// 지금 멈춤을 이미 한 줄로 남겼는지(다시 받기 시작하면 false)
+    private var pauseMarked = false
+    /// 화면이 꺼져 다시 켜기를 못 한다고 이미 남겼는지
+    private var backgroundBlockMarked = false
     @Published private(set) var isRecording = false
     /// 전화·다른 앱이 마이크를 가져가 잠깐 멈춘 동안 참. 돌려받으면 저절로 다시 받는다(2026-11-26).
     @Published private(set) var isPaused = false
@@ -209,6 +236,7 @@ final class PhoneVoiceMemo: ObservableObject {
                   let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
             if type == .began {
                 self.isPaused = true
+                self.markPause("⏸ 멈춤 — 전화나 다른 앱이 마이크를 가져감")
             } else {
                 self.resume()
             }
@@ -217,7 +245,57 @@ final class PhoneVoiceMemo: ObservableObject {
         activeObserver = NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification,
                                                                 object: nil, queue: .main) { [weak self] _ in
             self?.resume()
+            self?.publish()
         }
+    }
+
+    /// 받아 적은 글을 받는다. 화면 글은 몰아서 바꾼다 — 긴 회의 글을 1초에 여러 번 다시 그리면 아이폰이 바빠지고,
+    /// 화면이 꺼진 동안엔 그릴 필요도 없다(2026-12-11 "화면을 꺼 놓으면 중간에 멈춤" 검토).
+    private func receive(_ text: String) {
+        latestText = text
+        let interval: TimeInterval = UIApplication.shared.applicationState == .active ? 0.3 : 5
+        let wait = interval - Date().timeIntervalSince(lastPublish)
+        if wait <= 0 {
+            publish()
+        } else if !publishScheduled {
+            publishScheduled = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+                self?.publishScheduled = false
+                self?.publish()
+            }
+        }
+    }
+
+    private func publish() {
+        lastPublish = Date()
+        if text != latestText {
+            text = latestText
+        }
+    }
+
+    /// 멈춤을 그 시각의 한 줄로 남긴다(한 번 멈출 때 한 줄만).
+    private func markPause(_ event: String) {
+        guard !pauseMarked else { return }
+        pauseMarked = true
+        transcriber.mark(event)
+    }
+
+    /// 멈췄다가 다시 받기 시작하면 한 줄 남긴다.
+    private func markResumed() {
+        guard pauseMarked else { return }
+        pauseMarked = false
+        backgroundBlockMarked = false
+        transcriber.mark("▶ 다시 받아 적음")
+    }
+
+    /// 다시 켜기가 "화면이 꺼진 동안엔 녹음을 새로 시작할 수 없음"으로 막혔으면 한 번 남긴다.
+    private func noteRestartError(_ error: Error) {
+        let code = (error as NSError).code
+        guard code == AVAudioSession.ErrorCode.cannotStartRecording.rawValue
+            || code == AVAudioSession.ErrorCode.insufficientPriority.rawValue,
+            !backgroundBlockMarked else { return }
+        backgroundBlockMarked = true
+        transcriber.mark("⚠ 화면이 꺼진 동안엔 아이폰이 다시 켜기를 막음 — 화면을 켜면 이어짐")
     }
 
     deinit {
@@ -232,10 +310,18 @@ final class PhoneVoiceMemo: ObservableObject {
         guard isRecording else { return }
         guard !engine.isRunning else {
             isPaused = false
+            markResumed()
             return
         }
         isPaused = true
-        guard (try? AudioResume.activateRecordingSession(mix: true)) != nil else { return }
+        // 전화 알림 없이 멈춘 경우(2초 확인에서 처음 알아챔)도 그 시각을 남긴다.
+        markPause("⏸ 멈춤 — 소리 받기가 멈춤(아이폰이 까닭을 알려 주지 않음)")
+        do {
+            try AudioResume.activateRecordingSession(mix: true)
+        } catch {
+            noteRestartError(error)
+            return
+        }
         let input = engine.inputNode
         input.removeTap(onBus: 0)
         // 마이크 형식을 다시 읽는다 — 0Hz(통화 중)면 걸지 않고, 옛 형식이 남았으면 엔진을 비워 새로 읽는다
@@ -252,8 +338,12 @@ final class PhoneVoiceMemo: ObservableObject {
         }
         installTap(on: input, format: format)
         engine.prepare()
-        if (try? engine.start()) != nil {
+        do {
+            try engine.start()
             isPaused = false
+            markResumed()
+        } catch {
+            noteRestartError(error)
         }
     }
 
@@ -279,6 +369,7 @@ final class PhoneVoiceMemo: ObservableObject {
         engine.prepare()
         if (try? engine.start()) != nil {
             isPaused = false
+            markResumed()
         }
     }
 
@@ -339,7 +430,7 @@ final class PhoneVoiceMemo: ObservableObject {
             let format = try VoiceMemoSaver.microphoneFormat(of: engine)
             let now = Date()
             file = try VoiceMemoSaver.openFile(at: VoiceMemoSaver.newRecordingURL(noteID: noteID, date: now), format: format)
-            transcriber.onText = { [weak self] text in self?.text = text }
+            transcriber.onText = { [weak self] text in self?.receive(text) }
             // 음성 인식이 허용되지 않았으면 받아 적기는 켜지 않는다(켜면 녹음 내내 2초마다 실패·재시도, 검토 2026-11-26).
             // 그 언어의 받아 적기를 지금 못 쓰면 알린다(녹음은 그대로, 재검토 2026-11-26).
             self.speechAllowed = speechAllowed
@@ -387,6 +478,9 @@ final class PhoneVoiceMemo: ObservableObject {
         // 노트에 실제로 들어간 글 — 다시 받아 적기(refine)가 이 글상자를 찾아 바꾼다.
         let header = "[받아 적은 글]\n"
         // 중간 저장이 새 글상자(머리말 붙음)로 덧붙여 쓰던 중이면 머리말을 그대로 둔다.
+        // 화면 글(text)은 몰아서 바뀌므로 늘 가장 새 글(latestText)을 넣는다.
+        let text = latestText
+        publish()
         var inserted = (savedBody?.hasPrefix(header) == true ? header : "") + VoiceMemoSaver.body(for: text)
         if let savedBody, store.notes.contains(where: { $0.id == noteID }) {
             // 회원님이 그새 그 글을 고쳤으면 지우지 않고 마지막 글을 아래에 덧붙인다.
@@ -415,7 +509,40 @@ final class PhoneVoiceMemo: ObservableObject {
 final class VoiceMemoCenter: ObservableObject {
     static let shared = VoiceMemoCenter()
 
-    var store: NoteStore?
+    var store: NoteStore? {
+        didSet {
+            // 앱이 막 켜졌을 때: 지난번 메모가 저장되지 않은 채 앱이 꺼졌으면 그 노트에 한 줄 남긴다.
+            DispatchQueue.main.async { [weak self] in self?.noteUnfinishedMemo() }
+        }
+    }
+
+    // MARK: 녹음 중 앱이 꺼졌는지 남기기 (2026-12-11 "화면을 꺼 놓으면 중간에 자기 혼자 멈춤" 검토)
+    // 녹음이 켜지면 "받는 중인 노트·마지막으로 살아 있던 시각"을 적어 두고(10초마다 고침), 멈추고 저장하면 지운다.
+    // 앱이 다시 켜졌을 때 이 기록이 남아 있으면 = 저장 전에 아이폰이 앱을 닫았거나 앱이 꺼진 것.
+
+    private static let liveMemoKey = "pennote.liveMemo"
+
+    private func markAlive() {
+        guard let memo else { return }
+        UserDefaults.standard.set(["id": memo.noteID.uuidString, "alive": Date().timeIntervalSince1970],
+                                  forKey: Self.liveMemoKey)
+    }
+
+    private func clearAlive() {
+        UserDefaults.standard.removeObject(forKey: Self.liveMemoKey)
+    }
+
+    private func noteUnfinishedMemo() {
+        guard memo == nil, let store,
+              let saved = UserDefaults.standard.dictionary(forKey: Self.liveMemoKey) else { return }
+        clearAlive()
+        guard let idText = saved["id"] as? String, let id = UUID(uuidString: idText),
+              store.notes.contains(where: { $0.id == id }) else { return }
+        let alive = (saved["alive"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()
+        store.appendText(TimedLines.stamp(alive)
+            + " ⚠ 이 뒤로 받아 적기가 끊김 — 저장 전에 앱이 꺼짐(아이폰이 앱을 닫음·앱 오류·직접 위로 밀어 닫음 가운데 하나). 이 시각은 앱이 마지막으로 살아 있던 때",
+            to: id)
+    }
     @Published private(set) var memo: PhoneVoiceMemo?
     /// 방금 저장한 노트. 목록 화면이 이 노트를 연다.
     @Published var savedNoteID: UUID?
@@ -432,6 +559,8 @@ final class VoiceMemoCenter: ObservableObject {
     @discardableResult
     func start(folderID: UUID?, hidden: Bool = false) -> Bool {
         guard memo == nil, AudioResume.micUsers == 0 else { return false }
+        // 앱이 켜지자마자 단축어로 시작해도 지난번 "앱 꺼짐" 기록을 먼저 남긴다(검토 2026-12-11).
+        noteUnfinishedMemo()
         // 지난 메모가 남긴 "열 노트"가 이번 메모 화면을 닫을 때 엉뚱하게 열리지 않게 비운다(3판 검토 2026-11-26).
         savedNoteID = nil
         self.folderID = folderID
@@ -460,6 +589,7 @@ final class VoiceMemoCenter: ObservableObject {
         VoiceMemoSaver.save(id: memo.noteID, date: memo.started, text: "", fromWatch: false,
                             folderID: folderID, store: store)
         savedBody = VoiceMemoSaver.body(for: "")
+        markAlive()
         autosaveTimer?.invalidate()
         let timer = Timer(timeInterval: 10, repeats: true) { [weak self] _ in self?.autosave() }
         RunLoop.main.add(timer, forMode: .common)
@@ -476,13 +606,14 @@ final class VoiceMemoCenter: ObservableObject {
         guard let memo, memo.isRecording, let store, let old = savedBody else { return }
         // 새 글상자로 덧붙여 쓰는 중이면 머리말을 그대로 둔다.
         let header = "[받아 적은 글]\n"
-        let new = (old.hasPrefix(header) ? header : "") + VoiceMemoSaver.body(for: memo.text)
+        markAlive()
+        let new = (old.hasPrefix(header) ? header : "") + VoiceMemoSaver.body(for: memo.latestText)
         guard new != old else { return }
         if store.quietlyReplace(old, with: new, in: memo.noteID) {
             savedBody = new
         } else if store.openPage(for: memo.noteID) == nil {
             // 바꿀 글상자를 못 찾음(회원님이 고쳐 둠): 새 글상자로 한 번 덧붙이고, 그 뒤로는 그것을 바꾼다.
-            let block = header + VoiceMemoSaver.body(for: memo.text)
+            let block = header + VoiceMemoSaver.body(for: memo.latestText)
             if store.quietlyAppend(block, to: memo.noteID) {
                 savedBody = block
             }
@@ -506,6 +637,7 @@ final class VoiceMemoCenter: ObservableObject {
         let wasHidden = hidden
         let body = savedBody
         endAutosave()
+        clearAlive()
         savedBody = nil
         self.memo = nil
         hidden = false
@@ -625,11 +757,29 @@ struct VoiceMemoView: View {
                 .font(.caption)
                 .foregroundColor(.secondary)
 
+            // 시각별 줄(PC 회의 도구 음성 메모처럼): 왼쪽 회색 시각, 오른쪽 말한 글. 멈춤 같은 일은 주황.
+            // LazyVStack — 긴 회의에서도 보이는 줄만 그린다.
             ScrollViewReader { proxy in
                 ScrollView {
-                    Text(memo.text.isEmpty ? "말씀하시면 여기에 글자가 나옵니다." : memo.text)
-                        .foregroundColor(memo.text.isEmpty ? .secondary : .primary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if memo.text.isEmpty {
+                        Text("말씀하시면 여기에 시각별로 글자가 나옵니다.")
+                            .foregroundColor(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        LazyVStack(alignment: .leading, spacing: 6) {
+                            ForEach(Array(memo.text.split(separator: "\n").enumerated()), id: \.offset) { _, raw in
+                                let line = TimedLines.split(raw)
+                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                    Text(line.stamp.trimmingCharacters(in: CharacterSet(charactersIn: "[]")))
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundColor(.secondary)
+                                    Text(line.text)
+                                        .foregroundColor(TimedLines.isEvent(line.text) ? .orange : .primary)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                        }
+                    }
                     Color.clear.frame(height: 1).id("end")
                 }
                 .onChange(of: memo.text) { _ in
@@ -642,7 +792,7 @@ struct VoiceMemoView: View {
                     .font(.footnote)
                     .foregroundColor(.red)
             }
-            Text("화면이 꺼져도 계속 받아 적습니다. 소리 파일도 함께 남습니다. 전화가 끝나면 저절로 이어 받습니다.")
+            Text("화면이 꺼져도 계속 받아 적습니다. 소리 파일도 함께 남습니다. 전화가 끝나면 저절로 이어 받습니다. 멈춘 때가 있으면 그 시각이 주황 줄로 남습니다.")
                 .font(.footnote)
                 .foregroundColor(.secondary)
 
